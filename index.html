@@ -208,7 +208,7 @@ input[type=text]:focus{border-color:var(--jade-deep)}
 #spDock .dock-x{position:absolute;top:-9px;right:-6px;width:26px;height:26px;border-radius:50%;
   background:var(--panel2);border:1px solid var(--line2);color:var(--dim);display:grid;place-items:center;z-index:2}
 #spDock .dock-x svg{width:12px;height:12px}
-body.has-dock main{padding-bottom:calc(196px + var(--sab))}
+body.has-dock main{padding-bottom:calc(272px + var(--sab))}
 
 /* ---------- toast ---------- */
 #toast{position:fixed;left:50%;bottom:calc(92px + var(--sab));transform:translate(-50%,16px);z-index:95;
@@ -276,7 +276,8 @@ function defaultState(){
     sessions:[],            // {id, techId, name, mins, cycles, ts, accent}
     holds:[],               // breath-hold tests {sec, ts}
     customs:[],             // custom patterns {id,name,phases:[i,h,o,h2]}
-    spotify:"",             // saved spotify url
+    spotify:"",             // active spotify url (docked player)
+    spotifyLib:[],          // saved spotify links {id,url,name,type}
     settings:{ chimes:true, ambient:false, haptics:true, volume:0.7 },
     lastTech:"box"
   };
@@ -290,6 +291,12 @@ function migrate(s){
   s.customs  = Array.isArray(s.customs)? s.customs : [];
   s.settings = Object.assign(d.settings, s.settings||{});
   if(typeof s.spotify!=="string") s.spotify = "";
+  if(!Array.isArray(s.spotifyLib)) s.spotifyLib = [];
+  // v1.0 stored a single link — fold it into the library
+  if(s.spotify && !s.spotifyLib.some(t=>t && t.url===s.spotify)){
+    const p = parseSpotify(s.spotify);
+    if(p) s.spotifyLib.unshift({ id:"s_"+uid(), url:s.spotify, name:p.type+" · "+p.id.slice(0,8), type:p.type });
+  }
   return s;
 }
 let S = migrate(store.load());
@@ -299,7 +306,7 @@ const save = ()=> store.save(S);
 const $  = (q,el=document)=> el.querySelector(q);
 const $$ = (q,el=document)=> [...el.querySelectorAll(q)];
 const esc = s => String(s).replace(/[&<>"']/g, c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
-const uid = ()=> Date.now().toString(36) + Math.random().toString(36).slice(2,7);
+function uid(){ return Date.now().toString(36) + Math.random().toString(36).slice(2,7); }
 const dayKey = ts => { const d=new Date(ts); return d.getFullYear()+"-"+String(d.getMonth()+1).padStart(2,"0")+"-"+String(d.getDate()).padStart(2,"0"); };
 const fmtSec = s => { s=Math.max(0,Math.round(s)); return Math.floor(s/60)+":"+String(s%60).padStart(2,"0"); };
 const todayStart = ()=>{ const d=new Date(); d.setHours(0,0,0,0); return d.getTime(); };
@@ -469,7 +476,7 @@ const TECHNIQUES = [
     durations:[1,2,3,5], defDur:2
   },
   {
-    id:"478", name:"4 · 7 · 8 Breath", goal:"Sleep", accent:"moon", geo:"triangle",
+    id:"478", name:"4 · 7 · 8 Breath", goal:"Sleep", accent:"moon", geo:"poly",
     pattern:[["in",4],["hold",7],["out",8]],
     patternStr:"4 · 7 · 8",
     sub:"Dr. Weil's natural tranquiliser. Long hold, longer exhale.",
@@ -512,38 +519,96 @@ function getTechnique(id){
   const [i,h,o,h2] = c.phases;
   const pat=[]; if(i>0)pat.push(["in",i]); if(h>0)pat.push(["hold",h]); if(o>0)pat.push(["out",o]); if(h2>0)pat.push(["hold2",h2]);
   return {
-    id:c.id, name:c.name, goal:"Custom", accent:"brass", geo:"diamond",
+    id:c.id, name:c.name, goal:"Custom", accent:"brass", geo:"poly",
     pattern:pat, patternStr:c.phases.filter((v,ix)=> v>0 || ix<3).map(v=>v%1?v.toFixed(1):v).join(" · "),
-    sub:"Your own pattern.", desc:"A pattern you built in the studio. Adjust or delete it any time.",
+    sub:"Your own pattern.", desc:"A pattern you built in the studio. Its shape is drawn to scale — every side is as long as its phase, so the dot moves at one constant speed and each turn is a transition.",
     durations:[2,3,5,10], defDur:3, custom:true
   };
 }
 
 /* ---------------- geometry: SVG paths per technique ----------------
    The stage is a 340×340 viewBox. Each geometry returns:
-   { pathD, corePos:{x,y}, buildExtras(svg)? , nostril? }
-   The comet dot travels the path proportionally to cycle progress.
+   { d, ticks?, verts?, twin?, open? }
+   The comet dot travels the path proportionally to cycle progress —
+   so when side lengths match phase seconds, the dot moves at constant
+   speed and every phase change lands exactly on a vertex.
 ------------------------------------------------------------------ */
 const VB = 340, C = VB/2;
+const clampASin = x => Math.asin(Math.min(1, Math.max(-1, x)));
+
+/* Cyclic polygon: unique convex polygon inscribed in a circle with the
+   given side lengths (in order). Returns null if n<3 or the longest
+   side is >= the sum of the rest (no closed polygon exists). */
+function cyclicPolygonPts(sides){
+  const n = sides.length;
+  if(n < 3) return null;
+  const max = Math.max(...sides), sum = sides.reduce((a,b)=>a+b,0);
+  if(max >= sum - max - 1e-9) return null;
+  const mi = sides.indexOf(max);
+  const angInside = R => sides.reduce((a,s)=> a + 2*clampASin(s/(2*R)), 0);
+  let R, angles;
+  if(angInside(max/2 + 1e-12) >= 2*Math.PI){
+    // circumcentre inside the polygon
+    let lo = max/2, hi = sum;
+    for(let i=0;i<90;i++){ const m=(lo+hi)/2; (angInside(m) > 2*Math.PI) ? lo=m : hi=m; }
+    R = (lo+hi)/2;
+    angles = sides.map(s=> 2*clampASin(s/(2*R)));
+  } else {
+    // circumcentre outside: the longest side subtends the reflex arc
+    const h = R => sides.reduce((a,s,i)=> a + (i===mi ? -clampASin(s/(2*R)) : clampASin(s/(2*R))), 0);
+    let lo = max/2, hi = max;
+    while(h(hi) <= 0 && hi < max*1e7) hi *= 2;
+    for(let i=0;i<90;i++){ const m=(lo+hi)/2; (h(m) < 0) ? lo=m : hi=m; }
+    R = (lo+hi)/2;
+    angles = sides.map((s,i)=> i===mi ? 2*Math.PI - 2*clampASin(s/(2*R)) : 2*clampASin(s/(2*R)));
+  }
+  // vertices clockwise starting at the top
+  let a = -Math.PI/2;
+  const pts = [];
+  for(let i=0;i<n;i++){ pts.push([R*Math.cos(a), R*Math.sin(a)]); a += angles[i]; }
+  return pts;
+}
+/* scale + centre a point set into a box of size `fit` around (cx,cy) */
+function fitPts(pts, cx, cy, fit){
+  const xs = pts.map(p=>p[0]), ys = pts.map(p=>p[1]);
+  const w = Math.max(...xs)-Math.min(...xs), hgt = Math.max(...ys)-Math.min(...ys);
+  const k = fit / Math.max(w, hgt, 1e-9);
+  const mx = (Math.max(...xs)+Math.min(...xs))/2, my = (Math.max(...ys)+Math.min(...ys))/2;
+  return pts.map(([x,y])=> [cx + (x-mx)*k, cy + (y-my)*k]);
+}
+/* circle path with radial tick marks at each phase boundary */
+function tickedCircle(fractions, r){
+  const d = `M ${C} ${C-r} A ${r} ${r} 0 1 1 ${C-0.01} ${C-r} Z`;
+  const ticks = (fractions||[]).map(f=>{
+    const a = -Math.PI/2 + f*2*Math.PI;
+    return { x1:C+(r-9)*Math.cos(a), y1:C+(r-9)*Math.sin(a), x2:C+(r+9)*Math.cos(a), y2:C+(r+9)*Math.sin(a) };
+  });
+  return { d, ticks };
+}
+function phaseFractions(pattern){
+  if(!pattern) return [];
+  const total = pattern.reduce((a,[,d])=>a+d,0);
+  let acc=0; return pattern.map(([,d])=>{ const f=acc/total; acc+=d; return f; });
+}
+
 function geoFor(tech){
   switch(tech.geo){
     case "square": {
       const s=210, x=C-s/2, y=C-s/2, r=26;
-      // rounded square starting top-left corner, clockwise: top, right, bottom, left
       const d = `M ${x+r} ${y} H ${x+s-r} A ${r} ${r} 0 0 1 ${x+s} ${y+r} V ${y+s-r} A ${r} ${r} 0 0 1 ${x+s-r} ${y+s} H ${x+r} A ${r} ${r} 0 0 1 ${x} ${y+s-r} V ${y+r} A ${r} ${r} 0 0 1 ${x+r} ${y} Z`;
       return { d };
     }
     case "circle": {
-      const r=112;
-      const d = `M ${C} ${C-r} A ${r} ${r} 0 1 1 ${C-0.01} ${C-r} Z`;
-      return { d };
+      return tickedCircle(phaseFractions(tech.pattern), 112);
     }
-    case "triangle": {
-      const R=128;
-      const p = a => [C + R*Math.sin(a), C - R*Math.cos(a)+14];
-      const [ax,ay]=p(0), [bx,by]=p(2.0944), [cx,cy]=p(4.1888);
-      const d = `M ${ax} ${ay} L ${bx} ${by} L ${cx} ${cy} Z`;
-      return { d };
+    case "poly": {
+      // sides proportional to phase seconds: 3·10·5·10 → trapezoid
+      const sides = tech.pattern.map(([,d])=>d);
+      const raw = cyclicPolygonPts(sides);
+      if(!raw) return tickedCircle(phaseFractions(tech.pattern), 112); // 2 phases or degenerate
+      const pts = fitPts(raw, C, C, 236);
+      const d = "M " + pts.map(p=> p[0].toFixed(2)+" "+p[1].toFixed(2)).join(" L ") + " Z";
+      return { d, verts: pts.map(p=>({x:p[0], y:p[1]})) };
     }
     case "wave": {
       // two rising crests (double inhale) then one long glide down
@@ -561,13 +626,8 @@ function geoFor(tech){
       const dR = `M ${C} 74 C ${C+96} 120 ${C+118} 210 ${C+78} 268`;
       return { d: dL + " " + dR.replace("M","L"), twin:{dL,dR} };
     }
-    case "diamond": {
-      const R=128;
-      const d = `M ${C} ${C-R} L ${C+R} ${C} L ${C} ${C+R} L ${C-R} ${C} Z`;
-      return { d };
-    }
   }
-  return { d:`M ${C} ${C-110} A 110 110 0 1 1 ${C-0.01} ${C-110} Z` };
+  return tickedCircle(phaseFractions(tech.pattern), 110);
 }
 
 /* breath level 0..1 given phase key + progress within phase */
@@ -635,8 +695,14 @@ const Session = {
     const g = geoFor(tech);
     const accent = tech.accent==="brass"?"var(--brass)": tech.accent==="coral"?"var(--coral)": tech.accent==="moon"?"var(--moon)":"var(--jade)";
     let extra="";
+    if(g.ticks){
+      extra += g.ticks.map(t=>`<line x1="${t.x1}" y1="${t.y1}" x2="${t.x2}" y2="${t.y2}" stroke="var(--line2)" stroke-width="3" stroke-linecap="round"/>`).join("");
+    }
+    if(g.verts){
+      extra += g.verts.map(v=>`<circle cx="${v.x}" cy="${v.y}" r="4.5" fill="var(--ink2)" stroke="var(--line2)" stroke-width="2"/>`).join("");
+    }
     if(g.twin){
-      extra = `<path id="chanL" d="${g.twin.dL}" fill="none" stroke="var(--line2)" stroke-width="3" stroke-linecap="round"/>
+      extra += `<path id="chanL" d="${g.twin.dL}" fill="none" stroke="var(--line2)" stroke-width="3" stroke-linecap="round"/>
                <path id="chanR" d="${g.twin.dR}" fill="none" stroke="var(--line2)" stroke-width="3" stroke-linecap="round"/>
                <text id="nosL" x="${C-108}" y="290" fill="var(--faint)" font-size="13" font-family="Spline Sans Mono" text-anchor="middle">L</text>
                <text id="nosR" x="${C+108}" y="290" fill="var(--faint)" font-size="13" font-family="Spline Sans Mono" text-anchor="middle">R</text>`;
@@ -925,11 +991,17 @@ function glyphFor(tech){
   switch(tech.geo){
     case "square": return `<svg viewBox="0 0 30 30"><rect x="5" y="5" width="20" height="20" rx="5" ${s}/><circle cx="15" cy="5" r="2.6" fill="${a}"/></svg>`;
     case "circle": return `<svg viewBox="0 0 30 30"><circle cx="15" cy="15" r="10" ${s}/><circle cx="15" cy="5" r="2.6" fill="${a}"/></svg>`;
-    case "triangle": return `<svg viewBox="0 0 30 30"><path d="M15 4 27 25H3z" ${s}/><circle cx="15" cy="4" r="2.6" fill="${a}"/></svg>`;
+    case "poly": {
+      const sides = (tech.pattern||[]).map(([,d])=>d);
+      const raw = cyclicPolygonPts(sides);
+      if(!raw) return `<svg viewBox="0 0 30 30"><circle cx="15" cy="15" r="10" ${s}/><circle cx="15" cy="5" r="2.6" fill="${a}"/></svg>`;
+      const pts = fitPts(raw, 15, 15, 21);
+      const d = "M " + pts.map(p=> p[0].toFixed(1)+" "+p[1].toFixed(1)).join(" L ") + " Z";
+      return `<svg viewBox="0 0 30 30"><path d="${d}" ${s}/><circle cx="${pts[0][0].toFixed(1)}" cy="${pts[0][1].toFixed(1)}" r="2.6" fill="${a}"/></svg>`;
+    }
     case "wave": return `<svg viewBox="0 0 30 30"><path d="M3 24C7 24 8 15 11 14c2-.6 2 2 4 0 3-3 2-8 6-8 3 0 4 10 6 16" ${s}/></svg>`;
     case "nostril": return `<svg viewBox="0 0 30 30"><path d="M9 26C4 19 7 9 15 4M21 26c5-7 2-17-6-22" ${s}/></svg>`;
     case "hof": return `<svg viewBox="0 0 30 30"><path d="M15 3c1 4-5 6-5 11a5 5 0 0 0 10 0c0-2-1-3-1-3s4 1 4 5a8 8 0 1 1-16 0c0-7 6-9 8-13z" ${s}/></svg>`;
-    case "diamond": return `<svg viewBox="0 0 30 30"><path d="M15 4 26 15 15 26 4 15z" ${s}/><circle cx="15" cy="4" r="2.6" fill="${a}"/></svg>`;
   }
   return "";
 }
@@ -1112,10 +1184,26 @@ function wirePractice(){
 }
 
 /* ---------- custom pattern builder ---------- */
+function customShapeSVG(vals, size){
+  const sides = vals.filter(v=>v>0);
+  const s = size||96, cx=s/2, cy=s/2;
+  const raw = sides.length>=3 ? cyclicPolygonPts(sides) : null;
+  let inner;
+  if(raw){
+    const pts = fitPts(raw, cx, cy, s*0.72);
+    const d = "M " + pts.map(p=> p[0].toFixed(1)+" "+p[1].toFixed(1)).join(" L ") + " Z";
+    inner = `<path d="${d}" fill="none" stroke="var(--brass)" stroke-width="2.5" stroke-linejoin="round"/>` +
+            pts.map(p=>`<circle cx="${p[0].toFixed(1)}" cy="${p[1].toFixed(1)}" r="3" fill="var(--ink2)" stroke="var(--brass)" stroke-width="1.5"/>`).join("");
+  } else {
+    inner = `<circle cx="${cx}" cy="${cy}" r="${s*0.34}" fill="none" stroke="var(--brass)" stroke-width="2.5"/><circle cx="${cx}" cy="${cy-s*0.34}" r="3" fill="var(--brass)"/>`;
+  }
+  return `<svg viewBox="0 0 ${s} ${s}" style="width:${s}px;height:${s}px;overflow:visible">${inner}</svg>`;
+}
 function openCustomBuilder(){
   openSheet(`
     <h3>Pattern studio</h3>
-    <p class="sub">Half-second steps. Set a side to zero to skip it — three-part patterns like 4·7·8 leave the last hold at 0.</p>
+    <p class="sub">Half-second steps. The shape is drawn to scale — each side is exactly as long as its phase, so 3 · 10 · 5 · 10 makes a trapezoid and the dot travels it at one constant speed. Set a side to zero to skip it.</p>
+    <div style="display:flex;justify-content:center;margin:16px 0 2px" id="cbPreview">${customShapeSVG([4,4,6,0])}</div>
     <div class="opt-label">Name</div>
     <input type="text" id="cbName" maxlength="24" placeholder="e.g. Evening 6·3·9">
     <div class="opt-label">Seconds</div>
@@ -1130,7 +1218,10 @@ function openCustomBuilder(){
       <button class="pill-btn primary" id="cbSave">${icon("plus")} Save pattern</button>
     </div>`);
   const vals=[4,4,6,0];
-  $$("input[data-cb]").forEach(r=> r.oninput=()=>{ const i=+r.dataset.cb; vals[i]=+r.value; $("#cbv"+i).textContent=(+r.value).toFixed(1); });
+  $$("input[data-cb]").forEach(r=> r.oninput=()=>{
+    const i=+r.dataset.cb; vals[i]=+r.value; $("#cbv"+i).textContent=(+r.value).toFixed(1);
+    $("#cbPreview").innerHTML = customShapeSVG(vals);
+  });
   $("#cbCancel").onclick = closeSheet;
   $("#cbSave").onclick = ()=>{
     if(vals[0]<=0 && vals[2]<=0){ toast("Pattern needs an inhale or an exhale"); return; }
@@ -1306,11 +1397,11 @@ function renderDock(){
   if(dockUrl !== S.spotify){ // rebuild only when the link changes, so playback isn't interrupted
     const p = parseSpotify(S.spotify);
     dock.innerHTML = `<div class="dock-inner">
-      <iframe src="https://open.spotify.com/embed/${p.type}/${p.id}?theme=0" height="80" loading="lazy"
+      <iframe src="https://open.spotify.com/embed/${p.type}/${p.id}?theme=0" height="152" loading="lazy"
         allow="autoplay; clipboard-write; encrypted-media; fullscreen; picture-in-picture" title="Spotify player"></iframe>
       <button class="dock-x" id="dockX" aria-label="Hide player">${icon("x")}</button>
     </div>`;
-    $("#dockX").onclick = ()=>{ dockHidden=true; renderDock(); toast("Player hidden — reload it from the Sound tab"); };
+    $("#dockX").onclick = ()=>{ S.spotify=""; save(); renderDock(); renderSpotifyList(); };
     dockUrl = S.spotify;
   }
   dock.classList.add("show");
@@ -1342,14 +1433,16 @@ function viewSound(){
   return headerHTML() + `
     <div class="section-label">Spotify</div>
     <div class="card">
-      <div class="rl" style="font-size:14px;font-weight:500">Play alongside your practice</div>
-      <div class="rs" style="margin:4px 0 12px">Paste a link to any track, playlist, album or episode — your guided meditation, a drone, whatever carries you. It keeps playing while a session runs.</div>
-      <input type="text" id="spUrl" placeholder="https://open.spotify.com/track/…" value="${esc(S.spotify)}" inputmode="url" autocomplete="off">
+      <div class="rl" style="font-size:14px;font-weight:500">Your Spotify library</div>
+      <div class="rs" style="margin:4px 0 12px">Save links to tracks, playlists, albums or episodes — guided meditations, drones, whatever carries you. Tap one to dock its player above the tab bar; it keeps playing while you practise, and you pause or resume inside the player itself.</div>
+      <input type="text" id="spUrl" placeholder="https://open.spotify.com/track/…" inputmode="url" autocomplete="off">
+      <div style="height:8px"></div>
+      <input type="text" id="spName" maxlength="40" placeholder="Name (optional — fetched from Spotify if left blank)" autocomplete="off">
       <div class="sheet-actions" style="margin-top:12px">
-        ${S.spotify? `<button class="pill-btn danger" id="spClear">${icon("x")} Remove</button>`:""}
-        <button class="pill-btn primary" id="spSet">Load player</button>
+        <button class="pill-btn primary" id="spSave">${icon("plus")} Save to library</button>
       </div>
-      <div class="rs" style="margin-top:10px">The player docks above the tab bar and keeps playing while you move around or run a session. Full-length playback needs a Spotify login in this browser; otherwise it plays previews.</div>
+      <div id="spList"></div>
+      <div class="rs" style="margin-top:10px">Full-length playback needs a Spotify login in this browser; otherwise the player plays previews.</div>
     </div>
     <div class="section-label">Your recordings</div>
     <div class="card">
@@ -1393,15 +1486,67 @@ async function renderSoundList(){
     });
   });
 }
+function renderSpotifyList(){
+  const mount = $("#spList"); if(!mount) return;
+  if(S.spotifyLib.length===0){
+    mount.innerHTML = `<div class="empty" style="padding:16px 4px"><b>Library is empty</b>Saved links appear here for one-tap playback.</div>`;
+    return;
+  }
+  mount.innerHTML = S.spotifyLib.map(t=>`
+    <div class="audio-item">
+      <button class="mini-btn ${S.spotify===t.url?'on':''}" data-spplay="${t.id}">${icon(S.spotify===t.url?"pause":"play")}</button>
+      <span style="flex:1;min-width:0"><span class="an">${esc(t.name)}</span>
+        <span class="log-sub" style="display:block">${esc(t.type)}</span></span>
+      <button class="mini-btn" data-spdel="${t.id}">${icon("trash")}</button>
+    </div>`).join("");
+  $$("[data-spplay]",mount).forEach(b=> b.onclick=()=>{
+    const t = S.spotifyLib.find(x=>x.id===b.dataset.spplay); if(!t) return;
+    S.spotify = (S.spotify===t.url) ? "" : t.url; // tap again to undock
+    dockHidden=false; save(); renderDock(); renderSpotifyList();
+  });
+  $$("[data-spdel]",mount).forEach(b=> b.onclick=()=>{
+    const t = S.spotifyLib.find(x=>x.id===b.dataset.spdel); if(!t) return;
+    confirmModal("Remove from library?", `“${t.name}” will be removed. Nothing changes on Spotify.`, "Remove", true, ()=>{
+      if(S.spotify===t.url){ S.spotify=""; renderDock(); }
+      S.spotifyLib = S.spotifyLib.filter(x=>x.id!==t.id); save();
+      renderSpotifyList(); toast("Removed from library");
+    });
+  });
+}
+async function fetchSpotifyTitle(url){
+  try{
+    const ctrl = new AbortController();
+    const to = setTimeout(()=>ctrl.abort(), 4500);
+    const r = await fetch("https://open.spotify.com/oembed?url="+encodeURIComponent(url), {signal:ctrl.signal});
+    clearTimeout(to);
+    if(!r.ok) return null;
+    const j = await r.json();
+    return (j && typeof j.title==="string" && j.title.trim()) ? j.title.trim().slice(0,60) : null;
+  }catch(e){ return null; }
+}
 function wireSound(){
-  $("#spSet").onclick = ()=>{
+  $("#spSave").onclick = async ()=>{
     const url = $("#spUrl").value.trim();
     if(!url){ toast("Paste a Spotify link first"); return; }
-    if(!parseSpotify(url)){ toast("That doesn't look like a Spotify link"); return; }
-    S.spotify=url; save(); dockHidden=false; renderDock(); render(); toast("Player loaded");
+    const p = parseSpotify(url);
+    if(!p){ toast("That doesn't look like a Spotify link"); return; }
+    if(S.spotifyLib.some(t=>t.url===url)){ toast("Already in your library"); return; }
+    if(S.spotifyLib.length>=20){ toast("Library is full — remove something first"); return; }
+    const manual = $("#spName").value.trim();
+    const rec = { id:"s_"+uid(), url, name: manual || p.type+" · "+p.id.slice(0,8), type:p.type };
+    S.spotifyLib.unshift(rec);
+    if(!S.spotify){ S.spotify = url; dockHidden=false; renderDock(); } // first save docks immediately
+    save();
+    $("#spUrl").value=""; $("#spName").value="";
+    renderSpotifyList(); toast("Saved to library");
+    if(!manual){ // fetch the real title in the background
+      const title = await fetchSpotifyTitle(url);
+      if(title){
+        const it = S.spotifyLib.find(t=>t.id===rec.id);
+        if(it){ it.name = title; save(); renderSpotifyList(); }
+      }
+    }
   };
-  const clr=$("#spClear");
-  if(clr) clr.onclick = ()=>{ S.spotify=""; save(); renderDock(); render(); };
   $("#upZone").onclick = ()=> $("#audioFile").click();
   $("#audioFile").onchange = async e=>{
     const f=e.target.files[0]; if(!f) return;
@@ -1426,6 +1571,7 @@ function wireSound(){
     S.settings.volume=+e.target.value; save();
     $("#volVal").textContent = Math.round(S.settings.volume*100)+"%";
   };
+  renderSpotifyList();
   renderSoundList();
 }
 
